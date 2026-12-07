@@ -1,3 +1,13 @@
+buildscript {
+    dependencies {
+        constraints {
+            // The Spring Boot plugin brings commons-lang3 3.16 through commons-compress, which Dependabot
+            // reports (GHSA-j288-q9x7-2f5v). It only runs during the build, but the fixed version costs nothing.
+            classpath("org.apache.commons:commons-lang3:3.22.0")
+        }
+    }
+}
+
 plugins {
     java
     id("org.springframework.boot") version "4.2.0"
@@ -5,10 +15,6 @@ plugins {
 }
 
 group = "io.github.krasnopolskiy"
-
-repositories {
-    mavenCentral()
-}
 
 // Pin every resolved version in gradle.lockfile: builds are reproducible and
 // the SCA scan in CI reads the full list of direct and transitive dependencies.
