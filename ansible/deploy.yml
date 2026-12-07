@@ -1,0 +1,121 @@
+---
+# Deploys a published word-stats image and its PostgreSQL database as Docker
+# containers. Idempotent: a second run with the same image tag changes nothing.
+#
+#   POSTGRES_PASSWORD=... ansible-playbook -i <inventory> deploy.yml -e app_image_tag=sha-<commit>
+- name: Deploy word-stats with PostgreSQL
+  hosts: app
+  gather_facts: false
+  vars:
+    app_image_ref: "{{ app_image }}:{{ app_image_tag }}"
+    datasource_url: "jdbc:postgresql://{{ postgres_container }}:5432/{{ postgres_db }}"
+
+  tasks:
+    - name: Check the image tag
+      ansible.builtin.assert:
+        that:
+          - app_image_tag is defined
+          - app_image_tag is match('^sha-[0-9a-f]{7}$')
+        fail_msg: "Pass the immutable image tag: -e app_image_tag=sha-<7 hex digits>"
+        quiet: true
+
+    - name: Check the database password
+      ansible.builtin.assert:
+        that:
+          - postgres_password | length >= 16
+        fail_msg: "Set POSTGRES_PASSWORD (at least 16 characters) in the environment"
+        quiet: true
+      no_log: true
+
+    - name: Install the Python library the Docker modules need
+      ansible.builtin.apt:
+        name: python3-requests
+        state: present
+        update_cache: true
+        cache_valid_time: 86400
+      become: true
+
+    - name: Check that the Docker daemon answers
+      community.docker.docker_host_info:
+      register: docker_host
+
+    - name: Create the application network
+      community.docker.docker_network:
+        name: "{{ docker_network }}"
+
+    - name: Create the database volume
+      community.docker.docker_volume:
+        name: "{{ postgres_volume }}"
+
+    - name: Run PostgreSQL
+      community.docker.docker_container:
+        name: "{{ postgres_container }}"
+        image: "{{ postgres_image }}"
+        restart_policy: unless-stopped
+        networks:
+          - name: "{{ docker_network }}"
+        volumes:
+          - "{{ postgres_volume }}:/var/lib/postgresql/data"
+        env:
+          POSTGRES_DB: "{{ postgres_db }}"
+          POSTGRES_USER: "{{ postgres_user }}"
+          POSTGRES_PASSWORD: "{{ postgres_password }}"
+        healthcheck:
+          test: ["CMD-SHELL", "pg_isready -U {{ postgres_user }} -d {{ postgres_db }}"]
+          interval: 5s
+          timeout: 3s
+          retries: 10
+      no_log: true
+
+    - name: Wait until PostgreSQL is healthy
+      community.docker.docker_container_info:
+        name: "{{ postgres_container }}"
+      register: db_info
+      until: db_info.container.State.Health.Status == 'healthy'
+      retries: 30
+      delay: 2
+      no_log: true
+
+    - name: Pull the application image
+      community.docker.docker_image_pull:
+        name: "{{ app_image }}"
+        tag: "{{ app_image_tag }}"
+        pull: not_present
+
+    - name: Run the application
+      community.docker.docker_container:
+        name: "{{ app_container }}"
+        image: "{{ app_image_ref }}"
+        pull: never
+        restart_policy: unless-stopped
+        networks:
+          - name: "{{ docker_network }}"
+        published_ports:
+          - "127.0.0.1:{{ app_port }}:8080"
+        env:
+          SPRING_DATASOURCE_URL: "{{ datasource_url }}"
+          SPRING_DATASOURCE_USERNAME: "{{ postgres_user }}"
+          SPRING_DATASOURCE_PASSWORD: "{{ postgres_password }}"
+      no_log: true
+
+    - name: Wait until the application is healthy
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ app_port }}/actuator/health"
+        return_content: true
+      register: app_health
+      until: app_health.json is defined and app_health.json.status == 'UP'
+      retries: 40
+      delay: 3
+
+    - name: Read the deployed version
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ app_port }}/actuator/info"
+        return_content: true
+      register: app_info
+
+    - name: Check that the deployed version is the requested one
+      ansible.builtin.assert:
+        that:
+          - app_info.json.app.version == app_image_tag
+        fail_msg: "The server runs {{ app_info.json.app.version }}, expected {{ app_image_tag }}"
+        success_msg: "word-stats {{ app_image_tag }} runs on Docker {{ docker_host.host_info.ServerVersion }}"
