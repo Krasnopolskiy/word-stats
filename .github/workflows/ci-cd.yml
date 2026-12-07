@@ -1,16 +1,112 @@
 name: CI/CD
 
+# Pull requests run every check and build and test the image without publishing it.
+# main and v* tags also publish the image to GHCR. workflow_dispatch reruns the
+# pipeline by hand; from main it publishes too.
 on:
   push:
+    branches: [main]
+    tags: ["v*"]
   pull_request:
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE_NAME: ghcr.io/krasnopolskiy/word-stats
+  # Scanners run as Docker images pinned by digest.
+  GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+  TRIVY_IMAGE: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+  HADOLINT_IMAGE: hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
+  ANSIBLE_CORE_VERSION: "2.22.1"
+  ANSIBLE_LINT_VERSION: "26.11.1"
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  build:
-    name: Build and test
+  # ---------------------------------------------------------------- security --
+  secrets:
+    name: Secrets (Gitleaks)
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Check out the full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Scan every commit for secrets
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/repo" -w /repo "$GITLEAKS_IMAGE" \
+            git /repo --redact --verbose --exit-code 1 \
+            --report-format sarif --report-path /repo/gitleaks.sarif
+          echo "### Gitleaks: no secrets in $(git rev-list --count HEAD) commits" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the findings to the Security tab
+        if: ${{ !cancelled() && hashFiles('gitleaks.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: gitleaks.sarif
+          category: gitleaks
+
+      - name: Keep the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: gitleaks-report
+          path: gitleaks.sarif
+          if-no-files-found: ignore
+
+  sast:
+    name: SAST (CodeQL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Set up CodeQL for Java
+        uses: github/codeql-action/init@v4
+        with:
+          languages: java-kotlin
+          build-mode: none
+          queries: security-and-quality
+
+      - name: Analyse the code
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:java-kotlin
+          output: codeql-results
+
+      - name: Keep the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: codeql-report
+          path: codeql-results
+          if-no-files-found: ignore
+
+  sca:
+    name: SCA (Trivy, dependency review)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # dependency submission
+      security-events: write
     steps:
       - name: Check out the code
         uses: actions/checkout@v7
@@ -21,70 +117,354 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Cache Gradle and dependencies
+      - name: Name today's database cache
+        id: date
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the vulnerability database
         uses: actions/cache@v6
         with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', 'gradle/wrapper/gradle-wrapper.properties') }}
-          restore-keys: |
-            gradle-${{ runner.os }}-
+          path: ${{ runner.temp }}/trivy-cache
+          key: trivy-fs-db-${{ steps.date.outputs.date }}
+          restore-keys: trivy-fs-db-
 
-      - name: Install dependencies
-        run: ./gradlew downloadDependencies --info --console=plain
+      - name: Scan direct and transitive dependencies (gradle.lockfile)
+        run: .github/scripts/trivy-scan.sh fs gradle.lockfile trivy-fs
 
-      - name: Build and test
-        run: ./gradlew build --console=plain
+      - name: Submit the dependency graph to GitHub
+        if: ${{ !cancelled() }}
+        uses: gradle/actions/dependency-submission@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
-      - name: Upload the jar
+      - name: Review dependency changes of the pull request
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          retry-on-snapshot-warnings: true
+
+      - name: Upload the findings to the Security tab
+        if: ${{ !cancelled() && hashFiles('trivy-fs.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-dependencies
+
+      - name: Keep the report
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: word-stats
-          path: build/libs/word-stats.jar
-          if-no-files-found: error
+          name: sca-report
+          path: trivy-fs.*
+          if-no-files-found: ignore
 
-  docker:
-    name: Build and push the image
-    needs: build
+  iac-lint:
+    name: IaC lint (Hadolint, ansible-lint)
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
-      packages: write
+      security-events: write
     steps:
       - name: Check out the code
         uses: actions/checkout@v7
 
+      - name: Lint the Dockerfile
+        run: |
+          docker run --rm -i "$HADOLINT_IMAGE" hadolint --format sarif - < Dockerfile > hadolint.sarif || true
+          docker run --rm -i "$HADOLINT_IMAGE" hadolint --failure-threshold warning - < Dockerfile
+          echo "### Hadolint: Dockerfile clean" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Lint the Ansible playbook
+        run: |
+          pip install --quiet "ansible-core==$ANSIBLE_CORE_VERSION" "ansible-lint==$ANSIBLE_LINT_VERSION"
+          ansible-galaxy collection install -r ansible/requirements.yml
+          ansible-lint --sarif-file ansible-lint.sarif ansible/
+          echo "### ansible-lint: production profile passed" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the Hadolint findings to the Security tab
+        if: ${{ !cancelled() && hashFiles('hadolint.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: hadolint.sarif
+          category: hadolint
+
+      - name: Upload the ansible-lint findings to the Security tab
+        if: ${{ !cancelled() && hashFiles('ansible-lint.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ansible-lint.sarif
+          category: ansible-lint
+
+  # ------------------------------------------------------------------- tests --
+  test:
+    name: Unit and integration tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle with its cache
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Run unit tests, then integration tests against PostgreSQL in Testcontainers
+        run: ./gradlew test integrationTest --console=plain
+
+      - name: Keep the test reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-reports
+          path: |
+            build/reports/tests/
+            build/test-results/
+          if-no-files-found: error
+
+      - name: Publish the test results
+        if: ${{ !cancelled() }}
+        uses: mikepenz/action-junit-report@a16be3a69023e9bd7e748ede768b3282ea7b30ce # v6.7.1
+        with:
+          check_name: Unit and integration test results
+          report_paths: build/test-results/*/TEST-*.xml
+          detailed_summary: true
+          include_passed: true
+
+  # ------------------------------------------------------------------- image --
+  image:
+    name: Build the image
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tags: ${{ steps.meta.outputs.tags }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Name the version after the commit
+        id: version
+        run: echo "version=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Tags and labels for the image
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=${{ steps.version.outputs.version }}
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build the image (multistage)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: APP_VERSION=${{ steps.version.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Save the image for the next jobs
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          mapfile -t tags < <(sed '/^$/d' <<< "$TAGS")
+          docker save "${tags[@]}" -o image.tar
+          {
+            echo "### Image"
+            echo
+            echo "Version: \`${{ steps.version.outputs.version }}\`, size $(docker image inspect "${tags[0]}" --format '{{.Size}}' | numfmt --to=iec)"
+            echo
+            printf -- "- \`%s\`\n" "${tags[@]}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Hand the image over
+        uses: actions/upload-artifact@v7
+        with:
+          name: image
+          path: image.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  image-scan:
+    name: Scan the image (Trivy)
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Take the image
+        uses: actions/download-artifact@v8
+        with:
+          name: image
+
+      - name: Name today's database cache
+        id: date
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the vulnerability databases
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/trivy-cache
+          key: trivy-image-db-${{ steps.date.outputs.date }}
+          restore-keys: trivy-image-db-
+
+      - name: Scan the operating system packages and the jars of the image
+        run: .github/scripts/trivy-scan.sh image image.tar trivy-image
+
+      - name: Upload the findings to the Security tab
+        if: ${{ !cancelled() && hashFiles('trivy-image.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+      - name: Keep the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-scan-report
+          path: trivy-image.*
+          if-no-files-found: ignore
+
+  e2e:
+    name: End-to-end tests on the image
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      checks: write
+    env:
+      VERSION: ${{ needs.image.outputs.version }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle with its cache
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Take the image
+        uses: actions/download-artifact@v8
+        with:
+          name: image
+
+      - name: Start the image with PostgreSQL
+        run: |
+          docker load -i image.tar
+          password=$(openssl rand -hex 16)
+          echo "::add-mask::$password"
+          echo "POSTGRES_PASSWORD=$password" >> "$GITHUB_ENV"
+          echo "IMAGE=$IMAGE_NAME:$VERSION" >> "$GITHUB_ENV"
+          IMAGE="$IMAGE_NAME:$VERSION" POSTGRES_PASSWORD=$password docker compose up -d --wait --no-build
+          docker compose ps
+
+      - name: Run the user journey against the running image
+        env:
+          E2E_BASE_URL: http://localhost:8080
+        run: ./gradlew e2eTest --console=plain
+
+      - name: Keep the container logs
+        if: ${{ failure() }}
+        run: docker compose logs --no-color > compose.log
+
+      - name: Keep the test reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-reports
+          path: |
+            build/reports/tests/e2eTest/
+            build/test-results/e2eTest/
+            compose.log
+          if-no-files-found: ignore
+
+      - name: Publish the test results
+        if: ${{ !cancelled() }}
+        uses: mikepenz/action-junit-report@a16be3a69023e9bd7e748ede768b3282ea7b30ce # v6.7.1
+        with:
+          check_name: End-to-end test results
+          report_paths: build/test-results/e2eTest/TEST-*.xml
+          detailed_summary: true
+          include_passed: true
+
+      - name: Stop the containers
+        if: ${{ always() }}
+        run: docker compose down -v
+
+  # ----------------------------------------------------------------- release --
+  publish:
+    name: Publish the image to GHCR
+    needs: [secrets, sast, sca, iac-lint, test, image, image-scan, e2e]
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Take the image that passed the checks
+        uses: actions/download-artifact@v8
+        with:
+          name: image
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Tags and labels for the image
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=ref,event=branch
-            type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=sha,prefix=sha-
-            type=raw,value=latest,enable={{is_default_branch}}
-
-      - name: Build and push the image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          # Push only from the default branch and version tags; pull requests
-          # and feature branches build the image to validate it but do not publish.
-          push: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Push every tag
+        env:
+          TAGS: ${{ needs.image.outputs.tags }}
+          VERSION: ${{ needs.image.outputs.version }}
+        run: |
+          docker load -i image.tar
+          mapfile -t tags < <(sed '/^$/d' <<< "$TAGS")
+          for tag in "${tags[@]}"; do
+            docker push --quiet "$tag"
+          done
+          digest=$(docker image inspect "$IMAGE_NAME:$VERSION" --format '{{index .RepoDigests 0}}')
+          {
+            echo "### Published to GHCR"
+            echo
+            echo "Digest: \`$digest\`"
+            echo
+            printf -- "- \`%s\`\n" "${tags[@]}"
+            echo
+            echo "\`docker pull $IMAGE_NAME:$VERSION\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,3 @@
+# Vulnerabilities accepted after review, one ID per line with the reason above it.
+# Trivy reads this file in the sca and image-scan jobs; an entry here stops a
+# finding from failing the pipeline, so every entry needs a written reason.
