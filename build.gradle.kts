@@ -76,6 +76,8 @@ tasks.withType<JavaCompile> {
 }
 
 tasks.withType<Test> {
+    // Mockito's agent extends the boot class path, which turns class data sharing off with a warning.
+    jvmArgs("-Xshare:off")
     testLogging {
         events("failed")
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
