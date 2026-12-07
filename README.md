@@ -105,7 +105,7 @@ test (unit + integration) ──> image ──┬─> image-scan ─────
 | `image` | builds the image once and hands it to the next jobs as an artifact |
 | `image-scan` | Trivy over the operating system packages and the jars of that image |
 | `e2e` | starts that image with PostgreSQL and runs the e2e suite against it |
-| `publish` | pushes that same image to GHCR (only `main`, `v*` tags or a manual run from `main`) |
+| `publish` | pushes that same image to GHCR (only `main`, `v*` tags or a manual run from `main`); when the commit is already published, as for a release tag on a commit of `main`, it adds the new tags to the existing image instead |
 | `deploy` | deploys it to the server with Ansible and checks it from outside (after `publish` only) |
 
 The cheap independent checks run first and in parallel. The image is built only from code that passed the tests,
