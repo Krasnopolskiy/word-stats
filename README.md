@@ -69,8 +69,8 @@ Images are public at `ghcr.io/krasnopolskiy/word-stats`:
 | Tag | Points to |
 |---|---|
 | `sha-<commit>` | the image built from that commit; never moves, the deployment uses it |
-| `latest` | the newest build of `main` |
-| `1.0.0`, `1.0` | the release from the Git tag `v1.0.0` |
+| `latest` | the newest build of `main` or the newest release |
+| `X.Y.Z`, `X.Y` | a release from the Git tag `vX.Y.Z`, for example `1.0.1` and `1.0` |
 
 ```bash
 docker pull ghcr.io/krasnopolskiy/word-stats:latest
