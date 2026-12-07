@@ -6,7 +6,7 @@ WORKDIR /src
 
 # The wrapper and the build files come first, so Docker reuses the dependency
 # download layer when only the sources change.
-COPY gradlew settings.gradle.kts build.gradle.kts gradle.lockfile ./
+COPY gradlew settings.gradle.kts build.gradle.kts gradle.properties gradle.lockfile ./
 COPY gradle ./gradle
 RUN ./gradlew --no-daemon downloadDependencies
 
