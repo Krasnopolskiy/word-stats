@@ -16,10 +16,6 @@ plugins {
 
 group = "io.github.krasnopolskiy"
 
-repositories {
-    mavenCentral()
-}
-
 // Pin every resolved version in gradle.lockfile: builds are reproducible and
 // the SCA scan in CI reads the full list of direct and transitive dependencies.
 dependencyLocking {
