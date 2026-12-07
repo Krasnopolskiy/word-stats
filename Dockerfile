@@ -25,7 +25,11 @@ LABEL org.opencontainers.image.title="word-stats" \
       org.opencontainers.image.source="https://github.com/Krasnopolskiy/word-stats" \
       org.opencontainers.image.version="${APP_VERSION}"
 
-RUN addgroup -S -g 10001 app && adduser -S -u 10001 -G app app
+# Patch the base image's Alpine packages: its published tag can lag behind
+# security fixes (busybox, openssl), and the image scan blocks fixable HIGH ones.
+RUN apk upgrade --no-cache \
+    && addgroup -S -g 10001 app \
+    && adduser -S -u 10001 -G app app
 WORKDIR /app
 
 # Layers from the least to the most often changed one.
