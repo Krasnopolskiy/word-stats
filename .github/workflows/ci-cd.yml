@@ -1,8 +1,8 @@
 name: CI/CD
 
 # Pull requests run every check and build and test the image without publishing it.
-# main and v* tags also publish the image to GHCR. workflow_dispatch reruns the
-# pipeline by hand; from main it publishes too.
+# main and v* tags also publish the image to GHCR and deploy it to the server with
+# Ansible. workflow_dispatch reruns the pipeline by hand; from main it deploys too.
 on:
   push:
     branches: [main]
@@ -470,3 +470,155 @@ jobs:
             echo
             echo "\`docker pull $IMAGE_NAME:$VERSION\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # ------------------------------------------------------------------ deploy --
+  deploy:
+    name: Deploy to the server (Ansible)
+    needs: [image, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment:
+      name: production
+      url: ${{ steps.port.outputs.url }}
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      checks: write
+    env:
+      VERSION: ${{ needs.image.outputs.version }}
+      INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+      INSTABOX_SANDBOX: ${{ vars.INSTABOX_SANDBOX }}
+      INSTABOX_CLI: instabox@0.8.563
+      INSTABOX_NO_TELEMETRY: "1"
+      INSTABOX_NO_UPDATE_CHECK: "1"
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install Ansible and the Docker collection
+        run: |
+          pip install --quiet "ansible-core==$ANSIBLE_CORE_VERSION"
+          ansible-galaxy collection install -r ansible/requirements.yml
+
+      - name: Set up Node.js for the instabox CLI
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Wake the server
+        run: |
+          ib() { npx -y "$INSTABOX_CLI" "$@"; }
+          for attempt in $(seq 1 20); do
+            state=$(ib get "$INSTABOX_SANDBOX" --json | jq -r .state)
+            echo "attempt $attempt: $state"
+            case $state in
+              running) exit 0 ;;
+              suspended | paused) ib resume "$INSTABOX_SANDBOX" --no-wait || true ;;
+              stopped) ib start "$INSTABOX_SANDBOX" --no-wait || true ;;
+            esac
+            sleep 10
+          done
+          echo "::error::the server did not start"
+          exit 1
+
+      - name: Publish the application port
+        id: port
+        run: |
+          url=$(npx -y "$INSTABOX_CLI" port publish "$INSTABOX_SANDBOX" 8080 --name word-stats --json | jq -r .url)
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Issue a one-hour SSH token and write the inventory
+        env:
+          KNOWN_HOSTS: ${{ vars.INSTABOX_KNOWN_HOSTS }}
+        run: |
+          token_json=$(npx -y "$INSTABOX_CLI" ssh-token "$INSTABOX_SANDBOX" --ttl 1h --json)
+          SSH_USER=$(jq -r .token <<< "$token_json")
+          echo "::add-mask::$SSH_USER"
+          SSH_HOST=$(jq -r .host <<< "$token_json") SSH_PORT=$(jq -r .port <<< "$token_json") SSH_USER=$SSH_USER \
+            ansible/ci-inventory.sh "$RUNNER_TEMP/deploy"
+
+      - name: Deploy the image
+        working-directory: ansible
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+        run: |
+          set -o pipefail
+          ansible-playbook -i "$RUNNER_TEMP/deploy/inventory.ini" deploy.yml -e "app_image_tag=$VERSION" \
+            | tee "$RUNNER_TEMP/deploy/ansible-run1.log"
+
+      - name: Run the playbook again, it must change nothing
+        working-directory: ansible
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+        run: |
+          set -o pipefail
+          ansible-playbook -i "$RUNNER_TEMP/deploy/inventory.ini" deploy.yml -e "app_image_tag=$VERSION" \
+            | tee "$RUNNER_TEMP/deploy/ansible-run2.log"
+          recap=$(grep -E '^word-stats +:' "$RUNNER_TEMP/deploy/ansible-run2.log")
+          if ! grep -qE 'changed=0 .*failed=0' <<< "$recap"; then
+            echo "::error::the second run changed something: $recap"
+            exit 1
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle with its cache
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Check the deployed service from outside
+        env:
+          URL: ${{ steps.port.outputs.url }}
+        run: |
+          deployed=$(curl -fsS --retry 5 --retry-all-errors "$URL/actuator/info" | jq -r .app.version)
+          echo "Deployed version: $deployed"
+          [ "$deployed" = "$VERSION" ] || { echo "::error::expected $VERSION, the server runs $deployed"; exit 1; }
+          E2E_BASE_URL=$URL ./gradlew e2eTest --console=plain
+
+      - name: Summary
+        if: ${{ !cancelled() }}
+        env:
+          URL: ${{ steps.port.outputs.url }}
+        run: |
+          {
+            echo "### Deployed \`$VERSION\`"
+            echo
+            echo "Application: $URL"
+            echo
+            echo "| Ansible run | Recap |"
+            echo "|---|---|"
+            for run in 1 2; do
+              log="$RUNNER_TEMP/deploy/ansible-run$run.log"
+              [ -f "$log" ] && echo "| $run | \`$(grep -E '^word-stats +:' "$log" | tr -s ' ')\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the deployment logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: deploy-logs
+          path: |
+            ${{ runner.temp }}/deploy/ansible-run*.log
+            build/reports/tests/e2eTest/
+            build/test-results/e2eTest/
+          if-no-files-found: ignore
+
+      - name: Publish the test results
+        if: ${{ !cancelled() }}
+        uses: mikepenz/action-junit-report@a16be3a69023e9bd7e748ede768b3282ea7b30ce # v6.7.1
+        with:
+          check_name: End-to-end test results on the server
+          report_paths: build/test-results/e2eTest/TEST-*.xml
+          detailed_summary: true
+          include_passed: true
