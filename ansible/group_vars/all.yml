@@ -1,0 +1,15 @@
+---
+# Names, ports and versions of the deployment. No secrets: the database password
+# comes from the POSTGRES_PASSWORD environment variable at run time.
+app_image: ghcr.io/krasnopolskiy/word-stats
+app_container: word-stats-app
+app_port: 8080
+
+postgres_image: postgres:17.9-alpine
+postgres_container: word-stats-db
+postgres_db: wordstats
+postgres_user: wordstats
+postgres_volume: word-stats-pgdata
+postgres_password: "{{ lookup('ansible.builtin.env', 'POSTGRES_PASSWORD') }}"
+
+docker_network: word-stats
