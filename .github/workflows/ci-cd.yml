@@ -385,11 +385,13 @@ jobs:
       - name: Start the image with PostgreSQL
         run: |
           docker load -i image.tar
-          password=$(openssl rand -hex 16)
-          echo "::add-mask::$password"
-          echo "POSTGRES_PASSWORD=$password" >> "$GITHUB_ENV"
-          echo "IMAGE=$IMAGE_NAME:$VERSION" >> "$GITHUB_ENV"
-          IMAGE="$IMAGE_NAME:$VERSION" POSTGRES_PASSWORD=$password docker compose up -d --wait --no-build
+          # A throwaway password for this run; later steps (logs, down) read it from GITHUB_ENV.
+          POSTGRES_PASSWORD=$(openssl rand -hex 16)
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          export POSTGRES_PASSWORD IMAGE="$IMAGE_NAME:$VERSION"
+          echo "POSTGRES_PASSWORD=$POSTGRES_PASSWORD" >> "$GITHUB_ENV"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          docker compose up -d --wait --no-build
           docker compose ps
 
       - name: Run the user journey against the running image
