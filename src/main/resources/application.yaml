@@ -1,0 +1,6 @@
+spring:
+  application:
+    name: word-stats
+  datasource:
+    url: jdbc:postgresql://localhost:5432/wordstats
+    username: wordstats
