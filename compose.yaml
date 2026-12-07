@@ -1,0 +1,38 @@
+# The application and its database for a local run and for the e2e job.
+#   POSTGRES_PASSWORD=$(openssl rand -hex 16) docker compose up -d --build --wait
+# IMAGE picks a ready image instead of building one (the pipeline loads the image it built).
+name: word-stats
+
+services:
+  db:
+    image: postgres:17.9-alpine
+    environment:
+      POSTGRES_DB: wordstats
+      POSTGRES_USER: wordstats
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wordstats -d wordstats"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    image: ${IMAGE:-word-stats:local}
+    build:
+      context: .
+      args:
+        APP_VERSION: ${APP_VERSION:-local}
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/wordstats
+      SPRING_DATASOURCE_USERNAME: wordstats
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:

@@ -56,6 +56,7 @@ testing {
             useJUnitJupiter()
             dependencies {
                 implementation("tools.jackson.core:jackson-databind")
+                implementation("org.assertj:assertj-core")
             }
         }
     }
@@ -67,6 +68,11 @@ configurations["integrationTestRuntimeOnly"].extendsFrom(configurations.runtimeO
 
 tasks.named("check") {
     dependsOn(testing.suites.named("integrationTest"))
+}
+
+// The e2e suite checks a running deployment, so its result is never up to date.
+tasks.named<Test>("e2eTest") {
+    outputs.upToDateWhen { false }
 }
 
 tasks.withType<JavaCompile> {
