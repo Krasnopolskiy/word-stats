@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>word-stats</title>
+        <style>
+            :root {
+                --bg: #f7f7f5;
+                --fg: #1d1d1b;
+                --muted: #6b6b66;
+                --line: #d9d9d4;
+                --accent: #2f5d8a;
+                --card: #ffffff;
+                --error: #a33a2c;
+            }
+            @media (prefers-color-scheme: dark) {
+                :root {
+                    --bg: #161615;
+                    --fg: #ececea;
+                    --muted: #9a9a94;
+                    --line: #34342f;
+                    --accent: #7fa8d1;
+                    --card: #1f1f1d;
+                    --error: #e0806f;
+                }
+            }
+            * {
+                box-sizing: border-box;
+            }
+            body {
+                margin: 0;
+                background: var(--bg);
+                color: var(--fg);
+                font:
+                    16px/1.5 system-ui,
+                    sans-serif;
+            }
+            main {
+                max-width: 760px;
+                margin: 0 auto;
+                padding: 32px 16px 48px;
+            }
+            h1 {
+                margin: 0 0 4px;
+                font-size: 28px;
+            }
+            h2 {
+                margin: 32px 0 8px;
+                font-size: 18px;
+            }
+            p.lead {
+                margin: 0 0 24px;
+                color: var(--muted);
+            }
+            textarea {
+                width: 100%;
+                min-height: 160px;
+                padding: 12px;
+                border: 1px solid var(--line);
+                border-radius: 6px;
+                background: var(--card);
+                color: var(--fg);
+                font: inherit;
+                resize: vertical;
+            }
+            .controls {
+                display: flex;
+                gap: 12px;
+                align-items: center;
+                margin-top: 12px;
+                flex-wrap: wrap;
+            }
+            input[type="number"] {
+                width: 80px;
+                padding: 6px 8px;
+                border: 1px solid var(--line);
+                border-radius: 6px;
+                background: var(--card);
+                color: var(--fg);
+                font: inherit;
+            }
+            button {
+                padding: 8px 18px;
+                border: 0;
+                border-radius: 6px;
+                background: var(--accent);
+                color: var(--bg);
+                font: inherit;
+                cursor: pointer;
+            }
+            .card {
+                margin-top: 24px;
+                padding: 16px;
+                border: 1px solid var(--line);
+                border-radius: 6px;
+                background: var(--card);
+            }
+            .numbers {
+                display: flex;
+                gap: 24px;
+                flex-wrap: wrap;
+            }
+            .numbers b {
+                display: block;
+                font-size: 24px;
+            }
+            .numbers span,
+            .muted {
+                color: var(--muted);
+                font-size: 14px;
+            }
+            table {
+                width: 100%;
+                border-collapse: collapse;
+                font-variant-numeric: tabular-nums;
+            }
+            th,
+            td {
+                padding: 6px 8px;
+                border-bottom: 1px solid var(--line);
+                text-align: left;
+            }
+            td.num,
+            th.num {
+                text-align: right;
+            }
+            .error {
+                color: var(--error);
+            }
+            [hidden] {
+                display: none;
+            }
+        </style>
+    </head>
+    <body>
+        <main>
+            <h1>word-stats</h1>
+            <p class="lead">Paste a text to count its lines, words and characters and see its most frequent words.</p>
+
+            <form id="analyze-form">
+                <textarea name="text" required maxlength="100000" placeholder="Your text"></textarea>
+                <div class="controls">
+                    <label>Top words <input type="number" name="top" min="1" max="100" value="10" /></label>
+                    <button type="submit">Analyse</button>
+                    <span id="form-error" class="error" role="alert"></span>
+                </div>
+            </form>
+
+            <section id="result" class="card" hidden aria-live="polite">
+                <div class="numbers">
+                    <div><b id="r-lines"></b><span>lines</span></div>
+                    <div><b id="r-words"></b><span>words</span></div>
+                    <div><b id="r-characters"></b><span>characters</span></div>
+                </div>
+                <table>
+                    <thead>
+                        <tr>
+                            <th>#</th>
+                            <th>Word</th>
+                            <th class="num">Count</th>
+                        </tr>
+                    </thead>
+                    <tbody id="r-words-table"></tbody>
+                </table>
+                <p class="muted" id="r-link"></p>
+            </section>
+
+            <h2>Recent analyses</h2>
+            <table>
+                <thead>
+                    <tr>
+                        <th>#</th>
+                        <th>When</th>
+                        <th class="num">Lines</th>
+                        <th class="num">Words</th>
+                        <th class="num">Characters</th>
+                    </tr>
+                </thead>
+                <tbody id="recent"></tbody>
+            </table>
+            <p class="muted" id="version"></p>
+        </main>
+
+        <script>
+            const form = document.getElementById("analyze-form");
+            const formError = document.getElementById("form-error");
+
+            function cell(row, text, numeric) {
+                const td = row.insertCell();
+                td.textContent = text;
+                if (numeric) td.className = "num";
+            }
+
+            function showResult(analysis) {
+                document.getElementById("r-lines").textContent = analysis.lines;
+                document.getElementById("r-words").textContent = analysis.words;
+                document.getElementById("r-characters").textContent = analysis.characters;
+                const body = document.getElementById("r-words-table");
+                body.replaceChildren();
+                analysis.topWords.forEach((word, i) => {
+                    const row = body.insertRow();
+                    cell(row, i + 1, false);
+                    cell(row, word.word, false);
+                    cell(row, word.count, true);
+                });
+                document.getElementById("r-link").textContent = `Saved as analysis #${analysis.id}`;
+                document.getElementById("result").hidden = false;
+            }
+
+            async function loadRecent() {
+                const response = await fetch("api/analyses?limit=10");
+                if (!response.ok) return;
+                const body = document.getElementById("recent");
+                body.replaceChildren();
+                for (const analysis of await response.json()) {
+                    const row = body.insertRow();
+                    cell(row, analysis.id, false);
+                    cell(row, new Date(analysis.createdAt).toLocaleString(), false);
+                    cell(row, analysis.lines, true);
+                    cell(row, analysis.words, true);
+                    cell(row, analysis.characters, true);
+                }
+            }
+
+            async function loadVersion() {
+                const response = await fetch("actuator/info");
+                if (!response.ok) return;
+                const info = await response.json();
+                document.getElementById("version").textContent = `Version ${info.app?.version ?? "unknown"}`;
+            }
+
+            form.addEventListener("submit", async (event) => {
+                event.preventDefault();
+                formError.textContent = "";
+                const data = new FormData(form);
+                const response = await fetch("api/analyses", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ text: data.get("text"), top: Number(data.get("top")) }),
+                });
+                const body = await response.json();
+                if (!response.ok) {
+                    const fields = body.errors ? Object.values(body.errors).join("; ") : "";
+                    formError.textContent = fields || body.detail || "Something went wrong";
+                    return;
+                }
+                showResult(body);
+                loadRecent();
+            });
+
+            loadRecent();
+            loadVersion();
+        </script>
+    </body>
+</html>

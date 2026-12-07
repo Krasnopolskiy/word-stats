@@ -4,3 +4,20 @@ spring:
   datasource:
     url: jdbc:postgresql://localhost:5432/wordstats
     username: wordstats
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health, info
+  endpoint:
+    health:
+      show-components: always
+  info:
+    env:
+      enabled: true
+
+# The image sets APP_VERSION to its tag (sha-<commit>); the pipeline checks it after a deployment.
+info:
+  app:
+    version: ${APP_VERSION:dev}
