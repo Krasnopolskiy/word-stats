@@ -61,6 +61,10 @@ testing {
     }
 }
 
+// Integration tests compile against the application's own libraries too (JdbcClient, ...).
+configurations["integrationTestImplementation"].extendsFrom(configurations.implementation.get())
+configurations["integrationTestRuntimeOnly"].extendsFrom(configurations.runtimeOnly.get())
+
 tasks.named("check") {
     dependsOn(testing.suites.named("integrationTest"))
 }
@@ -80,11 +84,6 @@ tasks.withType<Test> {
 
 tasks.bootJar {
     archiveFileName = "word-stats.jar"
-}
-
-// Only the executable Spring Boot jar is needed.
-tasks.jar {
-    enabled = false
 }
 
 tasks.register("downloadDependencies") {
